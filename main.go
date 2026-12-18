@@ -60,8 +60,9 @@ type ResourceBurner struct {
 	networkStopChans []chan bool
 
 	// State tracking
-	lastScaleAction time.Time
-	scalingUp       bool
+	cpuScale        scaleState
+	memoryScale     scaleState
+	networkScale    scaleState
 	lastNetworkAt   time.Time
 	lastNetworkTxRx int64
 	networkRateMu   sync.Mutex
@@ -242,16 +243,51 @@ func (rb *ResourceBurner) getCurrentUtilization(ctx context.Context) (cpuPercent
 	return cpuPercent, memoryPercent, nil
 }
 
+type scaleState struct {
+	lastAction time.Time
+	scalingUp  bool
+}
+
+func (s scaleState) canAct(now time.Time, upDelay, downDelay time.Duration) bool {
+	if s.lastAction.IsZero() {
+		return true
+	}
+	if s.scalingUp {
+		return now.Sub(s.lastAction) >= upDelay
+	}
+	return now.Sub(s.lastAction) >= downDelay
+}
+
+func cpuWorkerStepPercent(numCPU int) float64 {
+	if numCPU <= 0 {
+		numCPU = 1
+	}
+	perWorker := 100.0 / float64(numCPU)
+	if perWorker < 20.0 {
+		return 20.0
+	}
+	return perWorker
+}
+
 func (rb *ResourceBurner) adjustCPULoad(targetUtilization, currentUtilization float64) {
+	rb.adjustCPULoadForCPUs(targetUtilization, currentUtilization, runtime.NumCPU())
+}
+
+func (rb *ResourceBurner) adjustCPULoadForCPUs(targetUtilization, currentUtilization float64, numCPU int) {
 	rb.cpuMutex.Lock()
 	defer rb.cpuMutex.Unlock()
 
+	if numCPU <= 0 {
+		numCPU = 1
+	}
+
 	utilizationDiff := targetUtilization - currentUtilization
-	maxWorkers := runtime.NumCPU() * 2
+	maxWorkers := numCPU * 2
+	step := cpuWorkerStepPercent(numCPU)
 
 	if utilizationDiff > 10 && rb.cpuWorkers < maxWorkers {
-		// Scale up CPU workers
-		newWorkers := minInt(int(math.Ceil(utilizationDiff/20)), maxWorkers-rb.cpuWorkers)
+		// Scale up CPU workers proportionally to host CPU count
+		newWorkers := minInt(int(math.Ceil(utilizationDiff/step)), maxWorkers-rb.cpuWorkers)
 		for i := 0; i < newWorkers; i++ {
 			stopChan := make(chan bool, 1)
 			rb.stopChannels = append(rb.stopChannels, stopChan)
@@ -262,8 +298,8 @@ func (rb *ResourceBurner) adjustCPULoad(targetUtilization, currentUtilization fl
 			rb.cpuWorkers, currentUtilization, targetUtilization)
 
 	} else if utilizationDiff < -10 && rb.cpuWorkers > 0 {
-		// Scale down CPU workers
-		workersToStop := minInt(rb.cpuWorkers, int(-utilizationDiff/20)+1)
+		// Scale down CPU workers proportionally to host CPU count
+		workersToStop := minInt(rb.cpuWorkers, int(math.Ceil(-utilizationDiff/step)))
 		for i := 0; i < workersToStop && len(rb.stopChannels) > 0; i++ {
 			// Stop the last worker
 			lastIdx := len(rb.stopChannels) - 1
@@ -678,70 +714,87 @@ func (rb *ResourceBurner) monitor(ctx context.Context) {
 			log.Printf("Current utilization - CPU: %.1f%% (95th: %.1f%%), Memory: %.1f%%, Network: %.1f Mbps, Workers: %d/%d, Memory: %d MB",
 				cpuUtil, cpu95th, memUtil, networkUtil, rb.cpuWorkers, rb.networkWorkers, len(rb.memoryData)/1024/1024)
 
-			// Only adjust if enough time has passed since last scaling action
-			now := time.Now()
-			if rb.scalingUp && now.Sub(rb.lastScaleAction) < rb.config.ScaleUpDelay {
-				continue
-			}
-			if !rb.scalingUp && now.Sub(rb.lastScaleAction) < rb.config.ScaleDownDelay {
-				continue
-			}
+			rb.reconcile(time.Now(), cpuUtil, cpu95th, memUtil, networkUtil)
+		}
+	}
+}
 
-			// ENFORCE MINIMUM REQUIREMENTS FIRST
-			needsMinimumEnforcement := false
+func (rb *ResourceBurner) reconcile(now time.Time, cpuUtil, cpu95th, memUtil, networkUtil float64) {
+	rb.reconcileCPU(now, cpuUtil, cpu95th)
+	rb.reconcileMemory(now, memUtil)
+	rb.reconcileNetwork(now, networkUtil)
+}
 
-			// 1. CPU 95th percentile must be > 20%
-			if cpu95th < rb.config.MinCPUUtilization {
-				log.Printf("⚠️  CPU 95th percentile (%.1f%%) below minimum requirement (%.1f%%) - scaling up",
-					cpu95th, rb.config.MinCPUUtilization)
-				rb.adjustCPULoad(rb.config.MinCPUUtilization+10, cpuUtil) // Add buffer
-				needsMinimumEnforcement = true
-			}
+func (rb *ResourceBurner) reconcileCPU(now time.Time, cpuUtil, cpu95th float64) {
+	if !rb.cpuScale.canAct(now, rb.config.ScaleUpDelay, rb.config.ScaleDownDelay) {
+		return
+	}
 
-			// 2. Memory utilization must be > 20% (for nodes where enabled)
-			if rb.config.EnableMemoryUtilization && memUtil < rb.config.MinMemoryUtilization {
-				log.Printf("⚠️  Memory utilization (%.1f%%) below minimum requirement (%.1f%%) - scaling up",
-					memUtil, rb.config.MinMemoryUtilization)
-				rb.adjustMemoryLoad(rb.config.MinMemoryUtilization+10, memUtil) // Add buffer
-				needsMinimumEnforcement = true
-			}
+	// 1. Enforce OCI minimum requirement: CPU 95th percentile must stay above MinCPUUtilization
+	if cpu95th < rb.config.MinCPUUtilization {
+		log.Printf("⚠️  CPU 95th percentile (%.1f%%) below minimum requirement (%.1f%%) - scaling up",
+			cpu95th, rb.config.MinCPUUtilization)
+		rb.adjustCPULoad(rb.config.MinCPUUtilization+10, cpuUtil)
+		rb.cpuScale = scaleState{lastAction: now, scalingUp: true}
+		return
+	}
 
-			// 3. Network utilization must be > 20%
-			if networkUtil < rb.config.MinNetworkUtilizationMbps {
-				log.Printf("⚠️  Network utilization (%.1f Mbps) below minimum requirement (%.1f Mbps) - scaling up",
-					networkUtil, rb.config.MinNetworkUtilizationMbps)
-				rb.adjustNetworkLoad(rb.config.MinNetworkUtilizationMbps+5, networkUtil) // Add buffer
-				needsMinimumEnforcement = true
-			}
+	// 2. Minimum 95th percentile is met: scale down if above target, or scale up only if target > min
+	if cpuUtil > rb.config.TargetCPUUtilization+10 && rb.cpuWorkers > 0 {
+		rb.adjustCPULoad(rb.config.TargetCPUUtilization, cpuUtil)
+		rb.cpuScale = scaleState{lastAction: now, scalingUp: false}
+	} else if rb.config.TargetCPUUtilization > rb.config.MinCPUUtilization && cpuUtil < rb.config.TargetCPUUtilization-10 {
+		rb.adjustCPULoad(rb.config.TargetCPUUtilization, cpuUtil)
+		rb.cpuScale = scaleState{lastAction: now, scalingUp: true}
+	}
+}
 
-			// If we're enforcing minimums, skip normal target-based adjustments
-			if needsMinimumEnforcement {
-				rb.lastScaleAction = now
-				rb.scalingUp = true
-				continue
-			}
+func (rb *ResourceBurner) reconcileMemory(now time.Time, memUtil float64) {
+	if !rb.config.EnableMemoryUtilization {
+		return
+	}
+	if !rb.memoryScale.canAct(now, rb.config.ScaleUpDelay, rb.config.ScaleDownDelay) {
+		return
+	}
 
-			// NORMAL TARGET-BASED ADJUSTMENTS (only if minimums are met)
-			needsCPUAdjustment := abs(cpuUtil-rb.config.TargetCPUUtilization) > 10
-			needsMemoryAdjustment := rb.config.EnableMemoryUtilization && abs(memUtil-rb.config.TargetMemoryUtilization) > 10
-			needsNetworkAdjustment := abs(networkUtil-rb.config.MinNetworkUtilizationMbps) > 5
+	if memUtil < rb.config.MinMemoryUtilization {
+		log.Printf("⚠️  Memory utilization (%.1f%%) below minimum requirement (%.1f%%) - scaling up",
+			memUtil, rb.config.MinMemoryUtilization)
+		rb.adjustMemoryLoad(rb.config.MinMemoryUtilization+10, memUtil)
+		rb.memoryScale = scaleState{lastAction: now, scalingUp: true}
+		return
+	}
 
-			if needsCPUAdjustment || needsMemoryAdjustment || needsNetworkAdjustment {
-				rb.scalingUp = cpuUtil < rb.config.TargetCPUUtilization ||
-					memUtil < rb.config.TargetMemoryUtilization ||
-					networkUtil < rb.config.MinNetworkUtilizationMbps
-				rb.lastScaleAction = now
+	if abs(memUtil-rb.config.TargetMemoryUtilization) > 10 {
+		rb.adjustMemoryLoad(rb.config.TargetMemoryUtilization, memUtil)
+		rb.memoryScale = scaleState{
+			lastAction: now,
+			scalingUp:  memUtil < rb.config.TargetMemoryUtilization,
+		}
+	}
+}
 
-				if needsCPUAdjustment {
-					rb.adjustCPULoad(rb.config.TargetCPUUtilization, cpuUtil)
-				}
-				if needsMemoryAdjustment {
-					rb.adjustMemoryLoad(rb.config.TargetMemoryUtilization, memUtil)
-				}
-				if needsNetworkAdjustment {
-					rb.adjustNetworkLoad(rb.config.MinNetworkUtilizationMbps, networkUtil)
-				}
-			}
+func (rb *ResourceBurner) reconcileNetwork(now time.Time, networkUtil float64) {
+	if rb.config.MinNetworkUtilizationMbps <= 0 {
+		return
+	}
+	if !rb.networkScale.canAct(now, rb.config.ScaleUpDelay, rb.config.ScaleDownDelay) {
+		return
+	}
+
+	if networkUtil < rb.config.MinNetworkUtilizationMbps {
+		log.Printf("⚠️  Network utilization (%.1f Mbps) below minimum requirement (%.1f Mbps) - scaling up",
+			networkUtil, rb.config.MinNetworkUtilizationMbps)
+		rb.adjustNetworkLoad(rb.config.MinNetworkUtilizationMbps+5, networkUtil)
+		rb.networkScale = scaleState{lastAction: now, scalingUp: true}
+		return
+	}
+
+	if abs(networkUtil-rb.config.MinNetworkUtilizationMbps) > 5 {
+		rb.adjustNetworkLoad(rb.config.MinNetworkUtilizationMbps, networkUtil)
+		rb.networkScale = scaleState{
+			lastAction: now,
+			scalingUp:  networkUtil < rb.config.MinNetworkUtilizationMbps,
 		}
 	}
 }

@@ -590,6 +590,71 @@ func TestResourceBurner_AdjustCPULoad_SmallPositiveDiff(t *testing.T) {
 	if rb.cpuWorkers != 1 {
 		t.Errorf("Expected one CPU worker for small positive diff, got %d", rb.cpuWorkers)
 	}
+	rb.adjustCPULoad(0.0, 100.0) // cleanup
+}
+
+func TestResourceBurner_AdjustCPULoadForTwoCPUs(t *testing.T) {
+	rb := createTestResourceBurner()
+
+	// On a 2-vCPU host each worker represents ~50% CPU, so diff 26% should only add 1 worker
+	rb.adjustCPULoadForCPUs(30.0, 4.0, 2)
+	if rb.cpuWorkers != 1 {
+		t.Errorf("Expected 1 CPU worker on 2-vCPU host for 26%% diff, got %d", rb.cpuWorkers)
+	}
+	rb.adjustCPULoadForCPUs(0.0, 100.0, 2) // cleanup
+}
+
+func TestResourceBurner_ReconcileCPUIndependentOfNetwork(t *testing.T) {
+	rb := createTestResourceBurner()
+	rb.config.TargetCPUUtilization = 20.0
+	rb.config.MinCPUUtilization = 20.0
+	rb.config.EnableMemoryUtilization = false
+
+	// Start with 2 CPU workers running
+	rb.adjustCPULoadForCPUs(100.0, 0.0, 2)
+	if rb.cpuWorkers == 0 {
+		t.Fatalf("Expected CPU workers > 0 before reconcile")
+	}
+
+	// Network is below minimum (0 Mbps), but CPU is 95% and 95th percentile is 95% (>= 20%)
+	// CPU must still scale down independently of network enforcement
+	now := time.Now()
+	rb.reconcile(now, 95.0, 95.0, 45.0, 0.0)
+
+	if rb.cpuWorkers != 0 {
+		t.Errorf("Expected CPU workers to scale down to 0 even when network is below minimum, got %d", rb.cpuWorkers)
+	}
+	if rb.networkWorkers == 0 {
+		t.Errorf("Expected network workers to scale up when network is below minimum, got %d", rb.networkWorkers)
+	}
+
+	// Cleanup network workers
+	rb.adjustNetworkLoad(0.0, 100.0)
+}
+
+func TestResourceBurner_ReconcileCPURespects95thPercentileRule(t *testing.T) {
+	rb := createTestResourceBurner()
+	rb.config.TargetCPUUtilization = 20.0
+	rb.config.MinCPUUtilization = 20.0
+	rb.config.EnableMemoryUtilization = false
+	rb.config.MinNetworkUtilizationMbps = 0
+
+	now := time.Now()
+
+	// When Target == Min == 20% and 95th percentile is already >= 20%, do NOT scale up just because current CPU is 5%
+	rb.reconcile(now, 5.0, 35.0, 45.0, 0.0)
+	if rb.cpuWorkers != 0 {
+		t.Errorf("Expected 0 CPU workers when 95th percentile (35%%) >= min (20%%), got %d", rb.cpuWorkers)
+	}
+
+	// Once 95th percentile drops below 20%, scale up CPU
+	rb.reconcile(now.Add(2*time.Minute), 5.0, 15.0, 45.0, 0.0)
+	if rb.cpuWorkers == 0 {
+		t.Errorf("Expected CPU workers > 0 when 95th percentile (15%%) < min (20%%), got %d", rb.cpuWorkers)
+	}
+
+	// Cleanup
+	rb.adjustCPULoad(0.0, 100.0)
 }
 
 func TestResourceBurner_AdjustMemoryLoad(t *testing.T) {
